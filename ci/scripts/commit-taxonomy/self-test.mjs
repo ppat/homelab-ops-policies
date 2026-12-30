@@ -365,6 +365,76 @@ for (const c of CASES) {
   else record('I23-matcher', 'NOT CAUGHT', `an unclassifiable matcher in a later in-repo file passed: ${opaque.fail.join(' / ') || 'nothing reported'}`)
 }
 
+// I24 -- the shared preset's conditional breaking marker, in both directions. The marker renders
+// unless the header's final type is chore or its scope's first dash-separated segment is
+// 'internal', and the predicate reads the RAW scope. A renderer that always marks, never marks, or
+// tests the rendered scope instead of the raw one must each fail something below.
+//
+// The closure cases strip this repo's own prefix restatement, because while it resolves last it
+// overrides every preset prefix and no preset template can reach a header -- which is the guard
+// that I24-shadowed asserts.
+{
+  const CONDITIONAL = "{{semanticCommitType}}{{#if semanticCommitScope}}({{semanticCommitScope}}){{/if}}{{#unless (or (equals semanticCommitType 'chore') (equals (lookup (split semanticCommitScope '-') 0) 'internal'))}}!{{/unless}}:"
+  const UNCONDITIONAL = '{{semanticCommitType}}{{#if semanticCommitScope}}({{semanticCommitScope}}){{/if}}!:'
+  const table = [
+    ['chore', 'internal-dependencies', 'chore(internal-dependencies):'],
+    ['chore', 'github-actions', 'chore(github-actions):'],
+    ['feat', 'internal-workflows', 'feat(internal-workflows):'],
+    ['feat', 'internal', 'feat(internal):'],
+    ['feat', 'internalx-y', 'feat(internalx-y)!:'],
+    ['feat', 'policies-best-practices', 'feat(policies-best-practices)!:'],
+    ['ci', 'renovate', 'ci(renovate)!:'],
+    ['feat', '', 'feat!:'],
+    // Raw-scope semantics: the template text's first segment is '{{#if x}}internal', not 'internal'.
+    ['feat', '{{#if x}}internal-dependencies{{/if}}', 'feat({{#if x}}internal-dependencies{{/if}})!:'],
+  ]
+  const wrong = table.filter(([type, scope, want]) => internals.renderPrefix(CONDITIONAL, type, scope) !== want)
+  if (wrong.length) record('I24-render', 'NOT CAUGHT', `the conditional marker renders wrongly for ${wrong.map(([t, s, w]) => `${t}/${s || "''"} (want ${w}, got ${internals.renderPrefix(CONDITIONAL, t, s)})`).join('; ')}`)
+  else record('I24-render', 'caught', `the conditional marker is withheld exactly for chore and raw internal-* scopes, across ${table.length} cells`)
+
+  const kinds = [[CONDITIONAL, 'conditional'], [UNCONDITIONAL, 'always'], ['{{semanticCommitType}}({{semanticCommitScope}}):', 'never']]
+  const misclassified = kinds.filter(([t, want]) => internals.classifyPrefix(t).breaking !== want)
+  if (misclassified.length) record('I24-classify', 'NOT CAUGHT', `breaking-marker classification is wrong for ${misclassified.map(([t]) => t).join(', ')}`)
+  else record('I24-classify', 'caught', 'a marker inside a block classifies as conditional, not as always-breaking')
+
+  const withMajorPrefix = (prefix) => offlinePresets((name, preset) => {
+    if (name === 'default') for (const rule of preset.packageRules) if (rule.matchUpdateTypes?.includes('major')) rule.commitMessagePrefix = prefix
+    return preset
+  })
+  const noLocalPrefix = patchJson('.github/renovate/scopes.json', (c) => { delete c.packageRules[0].commitMessagePrefix; return c })
+  const closureWith = async (dir, overrides) => (await run('closure', repoEnv(root, { prCommits: 0, prBody: '', offlinePresets: dir, overrides }))).fail
+
+  const conditional = await withMajorPrefix(CONDITIONAL)
+  const unconditional = await withMajorPrefix(UNCONDITIONAL)
+
+  const guard = await closureWith(conditional, noLocalPrefix)
+  if (guard.length) record('I24-guard', 'NOT CAUGHT', `with the preset's conditional marker deciding, a chore/internal-* header is still marked: ${guard.join(' / ')}`)
+  else record('I24-guard', 'held', 'with the preset\'s conditional marker deciding, no emittable chore/internal-* header carries a \'!\'')
+
+  const marked = await closureWith(unconditional, noLocalPrefix)
+  if (marked.some((f) => /'chore\(internal-dependencies\)!: .*commitlint rejects/s.test(f))) record('I24-falsifier', 'caught', 'an unconditional preset marker deciding the prefix emits chore(internal-dependencies)!:, which the gate rejects')
+  else record('I24-falsifier', 'NOT CAUGHT', `an unconditional preset marker passed: ${marked.join(' / ') || 'nothing reported'}`)
+
+  // The opposite direction: a type that is neither chore nor internal keeps the marker, and on an
+  // internal scope the gate rejects it. A renderer that withheld the marker too eagerly passes this.
+  const ciRenovate = patchJson('.github/renovate/scopes.json', (c) => {
+    delete c.packageRules[0].commitMessagePrefix
+    c.packageRules[2].semanticCommitType = 'ci'
+    return c
+  })
+  const kept = await closureWith(conditional, ciRenovate)
+  if (kept.some((f) => /'ci\(renovate\)!: .*commitlint rejects/s.test(f))) record('I24-kept', 'caught', 'a ci-typed renovate-config major keeps the conditional marker, and the gate rejects it')
+  else record('I24-kept', 'NOT CAUGHT', `the conditional marker was withheld for a non-chore type: ${kept.join(' / ') || 'nothing reported'}`)
+
+  const shadowed = await closureWith(unconditional, undefined)
+  if (shadowed.length) record('I24-shadowed', 'NOT CAUGHT', `this repo's own prefix, resolving last, does not override the preset's: ${shadowed.join(' / ')}`)
+  else record('I24-shadowed', 'held', 'this repo\'s own prefix, resolving last, overrides an unconditional preset marker')
+
+  const refused = await closureWith(await withMajorPrefix("{{semanticCommitType}}{{#if (includes semanticCommitScope 'x')}}!{{else}}{{/if}}:"), noLocalPrefix)
+  if (refused.some((f) => /cannot be checked/.test(f))) record('I24-refuse', 'caught', 'a marker condition outside the modelled helpers is refused rather than rendered')
+  else record('I24-refuse', 'NOT CAUGHT', `an unmodelled marker condition passed: ${refused.join(' / ') || 'nothing reported'}`)
+}
+
 rmSync(SANDBOX, { recursive: true, force: true })
 
 const bad = results.filter((r) => r.verdict !== 'caught' && r.verdict !== 'held')

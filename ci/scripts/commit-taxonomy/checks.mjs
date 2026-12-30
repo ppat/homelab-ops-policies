@@ -270,20 +270,129 @@ const walkSites = (sources) => {
 // A prefix built only from the semanticCommit* variables carries no literal of its own; what it
 // renders is those values, collected separately. Anything else must be a whole literal header --
 // or, if it is neither, it is refused rather than assumed harmless.
-const HANDLEBARS = /\{\{#if [^}]*\}\}|\{\{\/if\}\}|\{\{\{?semanticCommit(?:Type|Scope)\}?\}\}/g
+//
+// A template is parsed rather than pattern-stripped, because the shared preset's major rule makes
+// the breaking marker conditional on the header's final type and scope, and a pattern can only say
+// whether a '!' appears somewhere in the text, not when it renders. The modelled subset is the one
+// the extends chain uses: the two variables, {{#if}}/{{#unless}} blocks, and Renovate's own
+// `or`/`and`/`equals`/`split` helpers plus Handlebars' built-in `lookup`, each evaluated the way
+// Renovate defines it (util/template). Anything else -- `{{else}}`, another helper, another
+// variable -- is refused.
 const LITERAL_HEADER = /^([a-z]+)(?:\(([^)]*)\))?(!)?:$/
+const PREFIX_VARIABLES = ['semanticCommitType', 'semanticCommitScope']
+const PREFIX_HELPERS = {
+  or: (...args) => args.some(Boolean),
+  and: (...args) => args.every(Boolean),
+  equals: (a, b) => a === b,
+  split: (s, sep) => (typeof s === 'string' && typeof sep === 'string' ? s.split(sep) : []),
+  lookup: (obj, key) => obj?.[key],
+}
+// Handlebars' truthiness, which differs from JavaScript's on an empty array.
+const truthy = (v) => (Array.isArray(v) ? v.length > 0 : Boolean(v))
 
-const classifyPrefix = (value) => {
-  if (/^[()!:\s]*$/.test(value.replace(HANDLEBARS, ''))) return { kind: 'template', breaking: value.includes('!') }
-  const m = value.match(LITERAL_HEADER)
-  if (m) return { kind: 'literal', type: m[1], scope: m[2] ?? '', breaking: Boolean(m[3]) }
-  return { kind: 'unmodelled' }
+const tokenizeArgs = (text) => {
+  const tokens = []
+  const re = /\s*(\(|\)|'[^']*'|"[^"]*"|[^\s()'"]+)/y
+  let pos = 0
+  let m
+  while ((m = re.exec(text))) { tokens.push(m[1]); pos = re.lastIndex }
+  if (text.slice(pos).trim()) throw new Error(`cannot tokenize '${text}'`)
+  return tokens
 }
 
-const renderPrefix = (template, type, scope) => template
-  .replace(/\{\{#if semanticCommitScope\}\}(.*?)\{\{\/if\}\}/g, (_, body) => (scope ? body : ''))
-  .replace(/\{\{\{?semanticCommitType\}?\}\}/g, type)
-  .replace(/\{\{\{?semanticCommitScope\}?\}\}/g, scope)
+const parseExpr = (tokens) => {
+  const tok = tokens.shift()
+  if (tok === undefined) throw new Error('expression ends early')
+  if (tok === '(') {
+    const helper = tokens.shift()
+    if (!(helper in PREFIX_HELPERS)) throw new Error(`helper '${helper}' is not modelled`)
+    const args = []
+    while (tokens[0] !== ')') {
+      if (!tokens.length) throw new Error('unclosed sub-expression')
+      args.push(parseExpr(tokens))
+    }
+    tokens.shift()
+    return { helper, args }
+  }
+  if (/^'.*'$|^".*"$/.test(tok)) return { value: tok.slice(1, -1) }
+  if (/^\d+$/.test(tok)) return { value: Number(tok) }
+  if (PREFIX_VARIABLES.includes(tok)) return { variable: tok }
+  throw new Error(`'${tok}' is not a modelled variable, literal or sub-expression`)
+}
+
+// Nodes: { text } | { variable } | { block: 'if'|'unless', test, body: [nodes] }.
+const parseTemplate = (template) => {
+  const root = []
+  const stack = [{ body: root }]
+  const re = /\{\{\{?\s*([^}]*?)\s*\}?\}\}/g
+  let last = 0
+  let m
+  const append = (node) => stack.at(-1).body.push(node)
+  while ((m = re.exec(template))) {
+    if (m.index > last) append({ text: template.slice(last, m.index) })
+    last = re.lastIndex
+    const inner = m[1]
+    const open = inner.match(/^#(if|unless)\s+(.+)$/)
+    if (open) {
+      const tokens = tokenizeArgs(open[2])
+      const test = parseExpr(tokens)
+      if (tokens.length) throw new Error(`{{#${open[1]}}} takes one argument, got '${open[2]}'`)
+      const node = { block: open[1], test, body: [] }
+      append(node)
+      stack.push(node)
+    } else if (/^\/(if|unless)$/.test(inner)) {
+      const top = stack.pop()
+      if (!top?.block || `/${top.block}` !== inner) throw new Error(`unbalanced {{${inner}}}`)
+    } else if (PREFIX_VARIABLES.includes(inner)) {
+      append({ variable: inner })
+    } else {
+      throw new Error(`{{${inner}}} is not modelled`)
+    }
+  }
+  if (stack.length !== 1) throw new Error('unclosed block')
+  if (last < template.length) append({ text: template.slice(last) })
+  return root
+}
+
+const evalExpr = (expr, ctx) => {
+  if ('value' in expr) return expr.value
+  if (expr.variable) return ctx[expr.variable]
+  return PREFIX_HELPERS[expr.helper](...expr.args.map((a) => evalExpr(a, ctx)))
+}
+
+const evalNodes = (nodes, ctx) => nodes.map((n) => {
+  if ('text' in n) return n.text
+  if (n.variable) return ctx[n.variable] ?? ''
+  return truthy(evalExpr(n.test, ctx)) === (n.block === 'if') ? evalNodes(n.body, ctx) : ''
+}).join('')
+
+// Whether a '!' can render: 'never', 'always' (outside every block), or 'conditional'.
+const markerOf = (nodes, inBlock = false) => {
+  let found = 'never'
+  for (const n of nodes) {
+    if ('text' in n && n.text.includes('!')) return inBlock ? 'conditional' : 'always'
+    if (n.block && markerOf(n.body, true) !== 'never') found = 'conditional'
+  }
+  return found
+}
+const literalText = (nodes) => nodes.flatMap((n) => ('text' in n ? [n.text] : n.block ? [literalText(n.body)] : [])).join('')
+
+const classifyPrefix = (value) => {
+  const m = value.match(LITERAL_HEADER)
+  if (m) return { kind: 'literal', type: m[1], scope: m[2] ?? '', breaking: m[3] ? 'always' : 'never' }
+  let nodes
+  try { nodes = parseTemplate(value) } catch (e) { return { kind: 'unmodelled', reason: e.message } }
+  if (!/^[()!:\s]*$/.test(literalText(nodes))) return { kind: 'unmodelled', reason: 'carries literal text of its own' }
+  return { kind: 'template', breaking: markerOf(nodes) }
+}
+
+// `scope` is the RAW configured value, and that is Renovate's order rather than a simplification:
+// the prefix compiles in the commit message's first template pass, while the semanticCommitScope it
+// reads is still unrendered, so a predicate on the scope tests its template text and the rendered
+// scope only appears in a later pass. Every scope reaching this function is a literal -- the
+// scope-enum walk refuses a templated one -- so raw and rendered agree in the output here, and the
+// predicate is still evaluated on exactly what Renovate's would see.
+const renderPrefix = (template, type, scope) => evalNodes(parseTemplate(template), { semanticCommitType: type, semanticCommitScope: scope })
 
 // Renovate's own default when no rule sets commitMessagePrefix.
 const IMPLICIT_PREFIX = '{{semanticCommitType}}{{#if semanticCommitScope}}({{semanticCommitScope}}){{/if}}:'
@@ -299,12 +408,20 @@ const resolutionOrder = (sources) => [...sources.slice(1), sources[0]]
 // this repo's own rules last because its own files sit at the end of the extends chain (asserted
 // separately, since nothing but position makes that true).
 //
-// `narrow` holds the scopes a rule that reaches only part of the class can still produce, keyed by
-// matcher so a later rule with the same matcher replaces an earlier one. A rule reaching the whole
-// class clears it: everything declared before it is overridden outright, which is the mechanism by
-// which this repo's unconditional claim neutralises every preset rule above it.
+// `narrow`, `narrowType` and `narrowPrefix` hold the scopes, types and prefixes a rule that reaches
+// only part of the class can still produce, keyed by matcher so a later rule with the same matcher
+// replaces an earlier one. A rule reaching the whole class clears the map for each field it sets:
+// everything declared before it is overridden outright, which is the mechanism by which this repo's
+// unconditional claim neutralises every preset rule above it.
+//
+// Types and prefixes are narrowed for the same reason scopes are. The shared preset's breaking
+// marker sits on a rule reaching majors only, and it renders from the final type and scope, so a
+// fold that kept only whole-class setters would never see it. Combining every surviving prefix with
+// every surviving type and scope over-approximates -- two partial rules need not reach the same
+// upgrade -- and that is the side to err on: an extra combination can turn this red for nothing, a
+// missing one would leave it green over a header the gate rejects.
 const effective = (sources, cls) => {
-  const out = { type: null, scope: null, prefix: null, scopeClaim: null, narrow: new Map() }
+  const out = { type: null, scope: null, prefix: null, scopeClaim: null, narrow: new Map(), narrowType: new Map(), narrowPrefix: new Map() }
   for (const { name, config, local } of resolutionOrder(sources)) {
     if (config.semanticCommitType !== undefined) out.type = config.semanticCommitType
     if (config.semanticCommitScope !== undefined) { out.scope = config.semanticCommitScope; out.scopeClaim = { where: `${name} (top level)`, local } }
@@ -314,12 +431,15 @@ const effective = (sources, cls) => {
       const r = reach(rule, cls)
       if (r === 'none') continue
       if (r === 'some') {
-        if (rule.semanticCommitScope) out.narrow.set(JSON.stringify(matchers(rule).sort().map((k) => [k, rule[k]])), rule.semanticCommitScope)
+        const key = JSON.stringify(matchers(rule).sort().map((k) => [k, rule[k]]))
+        if (rule.semanticCommitScope) out.narrow.set(key, rule.semanticCommitScope)
+        if (rule.semanticCommitType !== undefined) out.narrowType.set(key, rule.semanticCommitType)
+        if (rule.commitMessagePrefix !== undefined) out.narrowPrefix.set(key, rule.commitMessagePrefix)
         continue
       }
-      if (rule.semanticCommitType !== undefined) out.type = rule.semanticCommitType
+      if (rule.semanticCommitType !== undefined) { out.type = rule.semanticCommitType; out.narrowType.clear() }
       if (rule.semanticCommitScope !== undefined) { out.scope = rule.semanticCommitScope; out.scopeClaim = { where: `${name} packageRules[${i}]`, local }; out.narrow.clear() }
-      if (rule.commitMessagePrefix !== undefined) out.prefix = rule.commitMessagePrefix
+      if (rule.commitMessagePrefix !== undefined) { out.prefix = rule.commitMessagePrefix; out.narrowPrefix.clear() }
     }
   }
   if (!out.scope) out.scopeClaim = null
@@ -350,7 +470,7 @@ const closure = async (env) => {
     if (site.key !== 'commitMessagePrefix') continue
     const prefix = classifyPrefix(site.value)
     if (prefix.kind === 'unmodelled') {
-      fail.push(`commitMessagePrefix '${site.value}' at ${site.path} is neither a semanticCommit* template nor a literal header -- cannot be checked`)
+      fail.push(`commitMessagePrefix '${site.value}' at ${site.path} is neither a semanticCommit* template nor a literal header (${prefix.reason}) -- cannot be checked`)
     } else if (prefix.kind === 'literal') {
       if (!types.includes(prefix.type)) where.push(`literal prefix at ${site.path} carries type '${prefix.type}', not in type-enum${suffix}`)
       if (!scopes.includes(prefix.scope)) where.push(`literal prefix at ${site.path} carries scope '${prefix.scope}', not in scope-enum${suffix}`)
@@ -392,14 +512,23 @@ const closure = async (env) => {
     }
   }
 
-  // Compose the header behind every scope this repo's rules claim and put each through commitlint.
+  // Compose the header behind every prefix, type and scope the resolved rules can leave standing, and
+  // put each through commitlint.
   // Closure over the set of headers those rules can claim; NOT over which of them a given dependency
   // draws, which is repo state and belongs to the merge-time gate.
+  //
+  // A prefix the walk above refused is left out here rather than guessed at; that refusal is
+  // already a failure.
   const emittable = new Map()
   for (const cls of UPGRADE_CLASSES) {
     const eff = effective(sources, cls)
-    for (const scope of new Set([eff.scope ?? '', ...eff.narrow.values()])) {
-      emittable.set(renderPrefix(eff.prefix ?? IMPLICIT_PREFIX, eff.type ?? 'chore', scope), cls.id)
+    const prefixes = new Set([eff.prefix ?? IMPLICIT_PREFIX, ...eff.narrowPrefix.values()])
+    for (const prefix of [...prefixes].filter((p) => classifyPrefix(p).kind !== 'unmodelled')) {
+      for (const type of new Set([eff.type ?? 'chore', ...eff.narrowType.values()])) {
+        for (const scope of new Set([eff.scope ?? '', ...eff.narrow.values()])) {
+          emittable.set(renderPrefix(prefix, type, scope), cls.id)
+        }
+      }
     }
   }
   // Both a normal subject and a degenerate one: an update carrying no version variables renders
