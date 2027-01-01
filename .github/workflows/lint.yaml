@@ -72,7 +72,7 @@ jobs:
       NODE_VERSION: "26.13.1"
     steps:
     - name: Setup repository and tools
-      uses: ppat/homelab-ops-actions/actions/setup-repository-tools@47ab12715ba5b3fc307c280a735ec80e2f2aae20 # v3.4.1
+      uses: ppat/homelab-ops-actions/actions/setup-repository-tools@d07063e1990c0cc35884283bb62ee57031c891f5 # v3.7.0
       with:
         # Full history: the pull-request-state steps read each of the pull request's own commits and
         # the paths it touched, not a squashed diff.
