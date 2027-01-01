@@ -43,7 +43,7 @@ jobs:
       # version actually deployed by infra-security-core in homelab-ops-kubernetes-apps -- all
       # three should move together.
       # renovate: datasource=helm depName=kyverno repository=https://kyverno.github.io/kyverno/
-      KYVERNO_CHART_VERSION: "3.9.2"
+      KYVERNO_CHART_VERSION: "3.10.0"
     steps:
     - name: Setup repository and tools
       uses: ppat/homelab-ops-actions/actions/setup-repository-tools@47ab12715ba5b3fc307c280a735ec80e2f2aae20 # v3.4.1
